@@ -99,6 +99,15 @@ test("login requires an access_token cookie in the response", async () => {
     await assert.rejects(client.loginToIJudge("student", "synthetic-password"), /did not return an access token/);
 });
 
+test("login rejects empty or deleted access_token cookies", async () => {
+    actions.getLoginAction = async () => "synthetic-login";
+    http.fetchIJudge = async () => new Response("", {
+        status: 303,
+        headers: { "set-cookie": "access_token=deleted; Path=/; Max-Age=0" },
+    });
+    await assert.rejects(client.loginToIJudge("student", "synthetic-password"), /did not return an access token/);
+});
+
 test("isSessionValid returns false for an expired session but does not treat 403 as expiration", async () => {
     http.fetchIJudge = async () => new Response("", { status: 401 });
     assert.equal(await client.isSessionValid("synthetic-session"), false);
@@ -117,9 +126,12 @@ test("isSessionValid recognizes serialized course data", async () => {
     assert.equal(await client.isSessionValid("synthetic-session"), true);
 });
 
-test("isSessionValid returns false for an unrelated successful page", async () => {
-    http.fetchIJudge = async () => new Response("<html><title>Other</title></html>", { status: 200 });
-    assert.equal(await client.isSessionValid("synthetic-session"), false);
+test("isSessionValid throws a compatibility error instead of returning false for an unrecognized HTTP 200 page", async () => {
+    http.fetchIJudge = async () => new Response("<html><title>Maintenance</title></html>", { status: 200 });
+    await assert.rejects(
+        client.isSessionValid("synthetic-session"),
+        (error) => error instanceof IJudgeCompatibilityError && error.code === "COURSE_DATA_UNRECOGNIZED"
+    );
 });
 
 test("fetchAuthenticatedPage passes the session token and returns bounded page text", async () => {

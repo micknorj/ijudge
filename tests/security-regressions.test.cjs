@@ -44,6 +44,15 @@ test("Server Action implementation does not persist or log discovered IDs", () =
     assert.doesNotMatch(source, /console\.(?:log|info|warn|error|debug)/);
 });
 
+test("runtime source has zero console logging, any types, or ts-ignore suppressions", () => {
+    for (const file of fs.readdirSync(srcDir).filter((name) => name.endsWith(".ts"))) {
+        const source = fs.readFileSync(path.join(srcDir, file), "utf8");
+        assert.doesNotMatch(source, /console\.(?:log|info|warn|error|debug)/, `${file} uses console logging`);
+        assert.doesNotMatch(source, /:\s*any\b|\bas\s+any\b/, `${file} uses any`);
+        assert.doesNotMatch(source, /@ts-(?:ignore|expect-error|nocheck)/, `${file} uses ts suppression`);
+    }
+});
+
 test("submission implementation uses course_problem_id and does not use cp_problem_id", () => {
     const source = read("src/submissions.ts");
     assert.match(source, /course_problem_id\s*:\s*problemId/);
@@ -55,11 +64,83 @@ test("authentication keeps the current SecretStorage key", () => {
     assert.match(source, /micknorj\.tools\.ijudge\.accessToken/);
 });
 
+test("manifest preserves 1.0.0 identity, zero runtime deps, pinned @types/vscode, and smart top-bar controls", () => {
+    const manifest = JSON.parse(read("package.json"));
+    assert.equal(manifest.publisher, "micknorj");
+    assert.equal(manifest.name, "tools-ijudge");
+    assert.equal(manifest.version, "1.0.0");
+    assert.equal(manifest.engines.vscode, "^1.90.0");
+    assert.equal(manifest.dependencies, undefined);
+    assert.equal(manifest.devDependencies["@types/vscode"], "1.90.0");
+    assert.deepEqual(manifest.activationEvents, ["onLanguage:python"]);
+
+    const editorTitle = manifest.contributes.menus["editor/title"];
+    assert.deepEqual(editorTitle, [
+        {
+            command: "micknorj.tools.ijudge.submit",
+            when: "editorLangId == python && resourceScheme == file",
+            group: "navigation@10",
+        },
+        {
+            submenu: "micknorj.tools.ijudge.menu",
+            when: "editorLangId == python && resourceScheme == file",
+            group: "navigation@11",
+        },
+    ]);
+
+    assert.deepEqual(manifest.contributes.submenus, [
+        {
+            id: "micknorj.tools.ijudge.menu",
+            label: "iJudge Account & Options",
+            icon: "$(chevron-down)",
+        },
+    ]);
+
+    assert.deepEqual(manifest.contributes.menus["micknorj.tools.ijudge.menu"], [
+        {
+            command: "micknorj.tools.ijudge.login",
+            when: "!micknorj.tools.ijudge.isLoggedIn",
+            group: "1_auth@1",
+        },
+        {
+            command: "micknorj.tools.ijudge.logout",
+            when: "micknorj.tools.ijudge.isLoggedIn",
+            group: "1_auth@1",
+        },
+        {
+            command: "micknorj.tools.ijudge.loginStatus",
+            group: "2_status@1",
+        },
+    ]);
+});
+
 test("repository tracks tests while VSIX packaging excludes them", () => {
     const gitignore = read(".gitignore");
-    const vscodeignore = read(".vscodeignore");
-    assert.doesNotMatch(gitignore, /^tests\/?$/m);
-    assert.match(vscodeignore, /^tests\/\*\*$/m);
+    const manifest = JSON.parse(read("package.json"));
+    assert.doesNotMatch(gitignore, /^\/?tests\/?$/m);
+    assert.deepEqual(manifest.files, ["out/*.js", "LICENSE", "CHANGELOG.md"]);
+});
+
+test("all source, test, manifest, and documentation files use LF line endings", () => {
+    const files = [
+        ...fs.readdirSync(srcDir).filter((name) => name.endsWith(".ts")).map((name) => path.join(srcDir, name)),
+        ...fs.readdirSync(__dirname).filter((name) => name.endsWith(".cjs")).map((name) => path.join(__dirname, name)),
+        path.join(root, "package.json"),
+        path.join(root, "tsconfig.json"),
+        path.join(root, "tsconfig.release.json"),
+        path.join(root, "README.md"),
+        path.join(root, "CHANGELOG.md"),
+        path.join(root, "SECURITY.md"),
+    ];
+    for (const file of files) {
+        const content = fs.readFileSync(file, "utf8");
+        assert.equal(content.includes("\r\n"), false, `${path.basename(file)} contains CRLF line endings`);
+    }
+});
+
+test("release tsconfig disables sourcemaps for clean VSIX packaging", () => {
+    const releaseConfig = JSON.parse(read("tsconfig.release.json"));
+    assert.equal(releaseConfig.compilerOptions.sourceMap, false);
 });
 
 test("current source and reconstructed tests contain no former username", () => {

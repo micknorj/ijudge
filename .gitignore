@@ -1,8 +1,4 @@
-node_modules/
-out/
-*.vsix
-*.log
-npm-debug.log*
-.DS_Store
-Thumbs.db
-*.zip
+/node_modules/
+/out/
+/tools-ijudge-*.vsix
+/.private/

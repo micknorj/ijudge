@@ -7,6 +7,7 @@ const {
     determineSubmissionStatus,
     formatCodeQualityIssue,
     formatScore,
+    inspectSubmissionResult,
     parseSubmissionResult,
     testcaseResultName,
 } = require("../out/submission-result.js");
@@ -265,4 +266,82 @@ test("maps testcase result codes to user-facing names", () => {
     assert.equal(testcaseResultName("T"), "Timeout");
     assert.equal(testcaseResultName("R"), "Restrict/Require Word");
     assert.equal(testcaseResultName("?"), "Error");
+});
+
+test("prevents pep8_score and testcase bleed across multiple submissions in one payload", () => {
+    const multi = JSON.stringify({
+        submissions: [
+            {
+                cps_id: 123,
+                result: "PP",
+                score: 100,
+                records: [
+                    { execution: 0.01, result: "P", testcase_id: 1 },
+                    { result: "P", testcase_id: 2, execution: 0.02 },
+                ],
+            },
+            {
+                cps_id: 124,
+                result: "--",
+                score: 0,
+                pep8_score: -5,
+                pep8: "C: 1, 0: Bleeding issue",
+                records: [
+                    { testcase_id: 99, result: "-", execution: 0.99 },
+                ],
+            },
+        ],
+    });
+
+    const result = parseSubmissionResult(123, multi);
+    assert.ok(result);
+    assert.equal(result.submissionId, 123);
+    assert.equal(result.score, 100);
+    assert.equal(result.qualityScore, undefined);
+    assert.deepEqual(result.qualityIssues, []);
+    assert.deepEqual(result.records.map((r) => r.testcaseId), [1, 2]);
+});
+
+test("supports shuffled field order and sibling RSC submission/records props", () => {
+    const rscProps = JSON.stringify({
+        records: [
+            { execution: 0.03, testcase_id: 2, result: "P" },
+            { result: "P", execution: null, testcase_id: 1 },
+        ],
+        submission: {
+            pep8_score: 9,
+            score: 100,
+            pep8: "C: 2, 4: Line too long",
+            result: "PP",
+            cps_id: 456,
+        },
+    });
+
+    const result = parseSubmissionResult(456, rscProps);
+    assert.ok(result);
+    assert.equal(result.submissionId, 456);
+    assert.equal(result.score, 100);
+    assert.equal(result.qualityScore, 9);
+    assert.deepEqual(result.qualityIssues, [
+        { category: "C", line: 2, column: 4, message: "Line too long" },
+    ]);
+    assert.deepEqual(result.records, [
+        { testcaseId: 1, result: "P", execution: undefined },
+        { testcaseId: 2, result: "P", execution: 0.03 },
+    ]);
+});
+
+test("inspectSubmissionResult distinguishes completed, judging, and unrecognized payloads", () => {
+    assert.equal(inspectSubmissionResult(123, "<html><title>Changed</title></html>").kind, "unrecognized");
+    assert.equal(inspectSubmissionResult(123, `{"cps_id":123,"result":"Judging","score":0}`).kind, "judging");
+    assert.equal(inspectSubmissionResult(123, plain).kind, "completed");
+});
+
+test("parses single-testcase legacy flat object without confusing submission result with testcase result", () => {
+    const flatSingle = `{"cps_id":123,"result":"-","score":0,"testcase_id":1,"result":"P","execution":0.01}`;
+    const result = parseSubmissionResult(123, flatSingle);
+    assert.ok(result);
+    assert.equal(result.result, "-");
+    assert.equal(result.records.length, 1);
+    assert.equal(result.records[0].result, "P");
 });

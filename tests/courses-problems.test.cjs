@@ -13,7 +13,7 @@ const {
     parseCourseProblemsResponse,
     validateAssignment,
 } = require("../out/problems.js");
-const { IJudgeCompatibilityError } = require("../out/errors.js");
+const { IJudgeCompatibilityError, OperationCancelledError } = require("../out/errors.js");
 
 const originalFetchAuthenticatedPage = client.fetchAuthenticatedPage;
 
@@ -227,7 +227,7 @@ test("finds an available exam-labelled assignment for normal validation", async 
     assert.equal(match.course.id, 78);
     assert.equal(match.problem.title, "Final Exam Practice");
     assert.equal(validateAssignment(match.problem), undefined);
-    assert.deepEqual(fetched, ["/courses/78/problems"]);
+    assert.ok(fetched.includes("/courses/78/problems"));
 });
 
 test("findAssignment returns undefined when enrolled course data does not expose the problem", async () => {
@@ -247,4 +247,78 @@ test("findAssignment returns undefined when enrolled course data does not expose
 
     assert.equal(match, undefined);
     assert.deepEqual(fetched, ["/courses/78/problems"]);
+});
+
+test("findAssignment fetches multiple courses in bounded parallel batches and aborts siblings on match", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let abortedSiblings = 0;
+    const fetched = [];
+
+    client.fetchAuthenticatedPage = async (path, _token, signal) => {
+        fetched.push(path);
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+
+        if (path === "/courses/2/problems") {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            inFlight--;
+            return courseProblemSource(2, { cpId: 3155, title: "Fast Match" });
+        }
+
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                inFlight--;
+                const id = Number(path.match(/\/courses\/(\d+)\//)[1]);
+                resolve(courseProblemSource(id, { cpId: 9000 + id }));
+            }, 80);
+
+            signal?.addEventListener("abort", () => {
+                clearTimeout(timer);
+                inFlight--;
+                abortedSiblings++;
+                reject(new OperationCancelledError());
+            }, { once: true });
+        });
+    };
+
+    const courses = Array.from({ length: 8 }, (_, idx) => ({
+        id: idx + 1,
+        name: `Course ${idx + 1}`,
+        enrolled: true,
+    }));
+
+    const match = await findAssignment(3155, courses, "synthetic-session");
+    assert.ok(match);
+    assert.equal(match.course.id, 2);
+    assert.equal(match.problem.title, "Fast Match");
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 4, `expected bounded concurrency 2..4, got ${maxInFlight}`);
+    assert.ok(fetched.length <= 4, `expected early short-circuit before fetching remaining courses, got ${fetched.length}`);
+    assert.ok(abortedSiblings >= 1, "expected in-flight sibling course requests to abort on match");
+});
+
+test("course and problem caches isolate entries by authGeneration", async () => {
+    let courseFetches = 0;
+    let problemFetches = 0;
+
+    client.fetchAuthenticatedPage = async (path) => {
+        if (path === "/courses") {
+            courseFetches++;
+            return `{"courseId":78,"courseName":"Course Gen ${courseFetches}","enrolled":true}`;
+        }
+        problemFetches++;
+        return courseProblemSource(78, { cpId: 3155, title: `Title Gen ${problemFetches}` });
+    };
+
+    const coursesGen1 = await getEnrolledCourses("synthetic-a", undefined, 1);
+    const coursesGen2 = await getEnrolledCourses("synthetic-b", undefined, 2);
+    assert.equal(coursesGen1[0].name, "Course Gen 1");
+    assert.equal(coursesGen2[0].name, "Course Gen 2");
+    assert.equal(courseFetches, 2);
+
+    const matchGen1 = await findAssignment(3155, coursesGen1, "synthetic-a", undefined, 1);
+    const matchGen2 = await findAssignment(3155, coursesGen2, "synthetic-b", undefined, 2);
+    assert.equal(matchGen1.problem.title, "Title Gen 1");
+    assert.equal(matchGen2.problem.title, "Title Gen 2");
+    assert.equal(problemFetches, 2);
 });

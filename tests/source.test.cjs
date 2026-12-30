@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { detectProblemId } = require("../out/source.js");
+const { detectProblemId, MAX_SOURCE_BYTES, validateSourceSize } = require("../out/source.js");
 
 test("detects triple-double-quote marker", () => {
     assert.equal(detectProblemId('"""3155"""\nprint("x")'), 3155);
@@ -37,4 +37,16 @@ test("rejects invalid, zero, negative and nonnumeric problem IDs", () => {
 test("rejects trailing code on the marker line", () => {
     assert.equal(detectProblemId("# 3155 print('x')"), undefined);
     assert.equal(detectProblemId('"""3155"""; print("x")'), undefined);
+});
+
+test("rejects mismatched triple quotes on the marker line", () => {
+    assert.equal(detectProblemId(`"""3155'''\nprint('x')`), undefined);
+    assert.equal(detectProblemId(`'''3155"""\nprint('x')`), undefined);
+});
+
+test("validateSourceSize enforces the 1 MB UTF-8 byte limit", () => {
+    assert.equal(validateSourceSize("a".repeat(MAX_SOURCE_BYTES)), undefined);
+    assert.match(validateSourceSize("a".repeat(MAX_SOURCE_BYTES + 1)), /1 MB/);
+    // Multibyte UTF-8 characters (3 bytes each) exceeding 1 MB despite fewer code units.
+    assert.match(validateSourceSize("ก".repeat(Math.floor(MAX_SOURCE_BYTES / 3) + 2)), /1 MB/);
 });

@@ -1,9 +1,19 @@
+import {
+    decodeJsonString,
+    extractBalancedObjectAt,
+    findBalancedObjectSpans,
+    findFlatObjects,
+    getDirectFieldRawValue,
+    getNumberField,
+    getStringField,
+    normalizeNextPayload,
+} from "./payload";
+
 export interface TestcaseResult {
     testcaseId: number;
     result: string;
     execution: number | undefined;
 }
-
 
 export interface CodeQualityIssue {
     category: string;
@@ -11,7 +21,6 @@ export interface CodeQualityIssue {
     column: number;
     message: string;
 }
-
 
 export interface SubmissionResult {
     submissionId: number;
@@ -22,583 +31,406 @@ export interface SubmissionResult {
     records: TestcaseResult[];
 }
 
+export type ParseSubmissionOutcome =
+    | { kind: "completed"; result: SubmissionResult }
+    | { kind: "judging" }
+    | { kind: "unrecognized" };
 
-interface QualityFields {
-    report: string | undefined;
-    score: number | undefined;
+interface ScopedSubmission {
+    submissionObject: string;
+    recordsScope: string;
+    isBalancedObject: boolean;
 }
 
-
-const MAX_SUBMISSION_REGION_CHARS =
-    2 * 1024 * 1024;
-
-const MAX_FLIGHT_STREAM_CHARS =
-    8 * 1024 * 1024;
-
-const MAX_QUALITY_REPORT_BYTES =
-    256 * 1024;
-
-const MAX_QUALITY_ISSUES =
-    100;
-
-const MAX_QUALITY_MESSAGE_CHARS =
-    500;
-
+const MAX_SUBMISSION_REGION_CHARS = 2 * 1024 * 1024;
+const MAX_FLIGHT_STREAM_CHARS = 8 * 1024 * 1024;
+const MAX_QUALITY_REPORT_BYTES = 256 * 1024;
+const MAX_QUALITY_ISSUES = 100;
+const MAX_QUALITY_MESSAGE_CHARS = 500;
 
 export function parseSubmissionResult(
     submissionId: number,
     source: string
 ): SubmissionResult | undefined {
-    const region =
-        findSubmissionRegion(
-            source,
-            submissionId
-        );
+    const outcome = inspectSubmissionResult(submissionId, source);
+    return outcome.kind === "completed" ? outcome.result : undefined;
+}
 
-    if (!region) {
-        return undefined;
+export function inspectSubmissionResult(
+    submissionId: number,
+    source: string
+): ParseSubmissionOutcome {
+    const normalized = normalizeNextPayload(source);
+    const scoped = findScopedSubmission(normalized, submissionId);
+    if (!scoped) {
+        return { kind: "unrecognized" };
     }
 
-    const result =
-        extractStringField(
-            region,
-            "result"
-        );
+    const headerScope = getHeaderScope(scoped);
+    const result = scoped.isBalancedObject
+        ? getStringField(headerScope, "result")
+        : extractEscapedStringField(headerScope, "result");
 
-    if (
-        !result ||
-        result === "Judging"
-    ) {
-        return undefined;
+    if (!result || result === "Judging") {
+        return { kind: "judging" };
     }
 
-    const score =
-        extractNumberField(
-            region,
-            "score"
-        );
+    const score = scoped.isBalancedObject
+        ? getNumberField(headerScope, "score")
+        : extractNumericField(headerScope, "score");
 
-    if (
-        score === undefined
-    ) {
-        return undefined;
+    if (score === undefined) {
+        return { kind: "judging" };
     }
 
-    const records =
-        extractTestcaseRecords(
-            region
-        );
-
-    if (
-        records.length === 0
-    ) {
-        return undefined;
+    const records = extractTestcaseRecords(scoped.recordsScope);
+    if (records.length === 0) {
+        return { kind: "judging" };
     }
 
-    const quality =
-        extractQualityFields(
-            region
-        );
+    // Extract pep8 report and pep8_score independently and strictly inside the target submission object.
+    const qualityScore = scoped.isBalancedObject
+        ? getNumberField(headerScope, "pep8_score")
+        : extractNumericField(headerScope, "pep8_score");
+    const qualityRef = scoped.isBalancedObject
+        ? getStringField(headerScope, "pep8")
+        : extractEscapedStringField(headerScope, "pep8");
 
-    const qualityReport =
-        extractQualityReport(
-            source,
-            quality.report
-        );
+    const qualityReport = extractQualityReport(source, qualityRef);
 
     return {
-        submissionId,
-        result,
-        score,
-
-        qualityScore:
-            quality.score,
-
-        qualityIssues:
-            qualityReport
-                ? extractQualityIssues(
-                    qualityReport
-                )
-                : [],
-
-        records,
+        kind: "completed",
+        result: {
+            submissionId,
+            result,
+            score,
+            qualityScore,
+            qualityIssues: qualityReport ? extractQualityIssues(qualityReport) : [],
+            records,
+        },
     };
 }
 
-
-export function determineSubmissionStatus(
-    result: SubmissionResult
-): "Passed" | "Not Passed" {
-    return (
-        result.records.length > 0 &&
-        result.records.every(
-            (record) =>
-                record.result === "P"
-        )
-    )
+export function determineSubmissionStatus(result: SubmissionResult): "Passed" | "Not Passed" {
+    return result.records.length > 0 && result.records.every((record) => record.result === "P")
         ? "Passed"
         : "Not Passed";
 }
 
-
-export function calculateQualityPercent(
-    qualityScore: number
-): number {
-    return (
-        Math.round(
-            (
-                (
-                    qualityScore + 10
-                ) /
-                20 *
-                100
-            ) *
-            100
-        ) /
-        100
-    );
+export function calculateQualityPercent(qualityScore: number): number {
+    return Math.round((((qualityScore + 10) / 20) * 100) * 100) / 100;
 }
 
+export function averageExecutionMs(result: SubmissionResult): number | undefined {
+    const executions = result.records
+        .map((record) => record.execution)
+        .filter((value): value is number => value !== undefined);
 
-export function averageExecutionMs(
-    result: SubmissionResult
-): number | undefined {
-    const executions =
-        result.records
-            .map(
-                (record) =>
-                    record.execution
-            )
-            .filter(
-                (
-                    value
-                ): value is number =>
-                    value !== undefined
-            );
-
-    if (
-        executions.length === 0
-    ) {
+    if (executions.length === 0) {
         return undefined;
     }
 
-    const total =
-        executions.reduce(
-            (
-                sum,
-                execution
-            ) =>
-                sum + execution,
-            0
-        );
-
-    return (
-        total /
-        executions.length *
-        1000
-    );
+    const total = executions.reduce((sum, execution) => sum + execution, 0);
+    return (total / executions.length) * 1000;
 }
 
-
-export function formatScore(
-    score: number
-): string {
-    return new Intl.NumberFormat(
-        "en-US",
-        {
-            maximumFractionDigits:
-                3,
-        }
-    ).format(
-        score
-    );
+export function formatScore(score: number): string {
+    return new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 }).format(score);
 }
 
-
-export function formatCodeQualityIssue(
-    issue: CodeQualityIssue
-): string {
-    return (
-        `Line ${issue.line}, ` +
-        `column ${issue.column} ` +
-        `(${issue.category}): ` +
-        issue.message
-    );
+export function formatCodeQualityIssue(issue: CodeQualityIssue): string {
+    return `Line ${issue.line}, column ${issue.column} (${issue.category}): ${issue.message}`;
 }
 
-
-export function testcaseResultName(
-    code: string
-): string {
+export function testcaseResultName(code: string): string {
     switch (code) {
         case "P":
             return "Passed";
-
         case "-":
             return "Incorrect";
-
         case "T":
             return "Timeout";
-
         case "R":
             return "Restrict/Require Word";
-
         default:
             return "Error";
     }
 }
 
-
-function findSubmissionRegion(
-    source: string,
+function findScopedSubmission(
+    normalizedSource: string,
     submissionId: number
-): string | undefined {
-    const match =
-        new RegExp(
-            `\\\\?"cps_id\\\\?"` +
-            `\\s*:\\s*${submissionId}` +
-            `(?=\\s*[,}])`
-        ).exec(
-            source
-        );
+): ScopedSubmission | undefined {
+    const candidates = findBalancedObjectSpans(normalizedSource, "cps_id");
+    let fallbackCandidate: ScopedSubmission | undefined;
 
-    if (
-        !match ||
-        match.index === undefined
-    ) {
-        return undefined;
-    }
-
-    return source.slice(
-        match.index,
-        match.index +
-            MAX_SUBMISSION_REGION_CHARS
-    );
-}
-
-
-function extractTestcaseRecords(
-    source: string
-): TestcaseResult[] {
-    const records:
-        TestcaseResult[] = [];
-
-    const seen =
-        new Set<number>();
-
-    const pattern =
-        /\\?"testcase_id\\?"\s*:\s*(\d+)\s*,\s*\\?"result\\?"\s*:\s*\\?"([^"\\]*)\\?"\s*,\s*\\?"execution\\?"\s*:\s*(null|[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/g;
-
-    for (
-        const match
-        of source.matchAll(
-            pattern
-        )
-    ) {
-        const testcaseId =
-            Number(
-                match[1]
-            );
-
-        if (
-            !Number.isSafeInteger(
-                testcaseId
-            ) ||
-            seen.has(
-                testcaseId
-            )
-        ) {
+    for (const span of candidates) {
+        if (getNumberField(span.text, "cps_id") !== submissionId) {
             continue;
         }
 
-        seen.add(
-            testcaseId
-        );
+        let recordsScope = span.text;
+        // If records live as a sibling prop on the enclosing RSC component props object,
+        // inspect only that parent's "records" array without crossing into another submission.
+        if (!span.text.includes('"testcase_id"') && span.parentStart >= 0) {
+            const parentText = extractBalancedObjectAt(normalizedSource, span.parentStart);
+            if (parentText && parentText.length <= MAX_SUBMISSION_REGION_CHARS) {
+                const siblingRecords = getDirectFieldRawValue(parentText, "records");
+                if (siblingRecords && siblingRecords.startsWith("[")) {
+                    recordsScope = siblingRecords;
+                }
+            }
+        }
 
-        const rawExecution =
-            match[3];
+        const scoped: ScopedSubmission = {
+            submissionObject: span.text,
+            recordsScope,
+            isBalancedObject: true,
+        };
 
-        const parsedExecution =
-            rawExecution === "null"
-                ? undefined
-                : Number(
-                    rawExecution
-                );
-
-        records.push({
-            testcaseId,
-
-            result:
-                match[2],
-
-            execution:
-                parsedExecution !==
-                    undefined &&
-                Number.isFinite(
-                    parsedExecution
-                )
-                    ? parsedExecution
-                    : undefined,
-        });
+        // Prefer a candidate that already has records if multiple copies appear in normalizedSource.
+        if (recordsScope.includes('"testcase_id"')) {
+            return scoped;
+        }
+        if (!fallbackCandidate) {
+            fallbackCandidate = scoped;
+        }
     }
 
-    return records.sort(
-        (
-            a,
-            b
-        ) =>
-            a.testcaseId -
-            b.testcaseId
+    if (fallbackCandidate) {
+        return fallbackCandidate;
+    }
+
+    // Legacy fragment fallback when fixture has no enclosing `{...}` braces.
+    const match = new RegExp(`"cps_id"\\s*:\\s*${submissionId}(?=\\s*[,}\\r\\n]|$)`).exec(
+        normalizedSource
     );
+    if (!match || match.index === undefined) {
+        return undefined;
+    }
+
+    const start = match.index;
+    const tail = normalizedSource.slice(start, start + MAX_SUBMISSION_REGION_CHARS);
+    const nextCps = tail.slice(1).search(/"cps_id"\s*:/);
+    const region = nextCps >= 0 ? tail.slice(0, nextCps + 1) : tail;
+
+    return {
+        submissionObject: region,
+        recordsScope: region,
+        isBalancedObject: false,
+    };
 }
 
+function getHeaderScope(scoped: ScopedSubmission): string {
+    if (!scoped.isBalancedObject) {
+        const firstTestcase = scoped.submissionObject.indexOf('"testcase_id"');
+        return firstTestcase >= 0
+            ? scoped.submissionObject.slice(0, firstTestcase)
+            : scoped.submissionObject;
+    }
 
-function extractQualityReport(
-    source: string,
-    value: string | undefined
-): string | undefined {
+    // When a flat fixture embeds `"testcase_id"` directly inside the same object alongside
+    // a duplicate `"result"` key, limit submission-level header extraction to before `"testcase_id"`.
+    const directTestcase = getDirectFieldRawValue(scoped.submissionObject, "testcase_id");
+    if (directTestcase !== undefined) {
+        const firstTestcase = scoped.submissionObject.indexOf('"testcase_id"');
+        if (firstTestcase > 0) {
+            const prefix = scoped.submissionObject.slice(0, firstTestcase).replace(/,\s*$/, "");
+            return `${prefix}}`;
+        }
+    }
+
+    return scoped.submissionObject;
+}
+
+function extractTestcaseRecords(scope: string): TestcaseResult[] {
+    const records: TestcaseResult[] = [];
+    const seen = new Set<number>();
+
+    // Path 1: Nested testcase objects (field-order-independent).
+    const testcaseObjects = findFlatObjects(scope, "testcase_id");
+    for (const object of testcaseObjects) {
+        // Skip enclosing legacy flat submission objects so Path 2 parses each testcase segment cleanly.
+        if (
+            getDirectFieldRawValue(object, "cps_id") !== undefined ||
+            countOccurrences(object, '"testcase_id"') > 1
+        ) {
+            continue;
+        }
+        const testcaseId = getNumberField(object, "testcase_id");
+        const result = getStringField(object, "result");
+        const execution = getNumberField(object, "execution");
+        addTestcaseRecord(records, seen, testcaseId, result, execution);
+    }
+
+    // Path 2: Legacy flat layout where multiple testcase triplets appear inside one flat object.
+    if (records.length === 0) {
+        const flatSegments = splitFlatTestcaseSegments(scope);
+        for (const segment of flatSegments) {
+            const testcaseId = extractNumericField(segment, "testcase_id");
+            const result = extractEscapedStringField(segment, "result");
+            const execution = extractNumericField(segment, "execution");
+            addTestcaseRecord(records, seen, testcaseId, result, execution);
+        }
+    }
+
+    return records.sort((a, b) => a.testcaseId - b.testcaseId);
+}
+
+function splitFlatTestcaseSegments(scope: string): string[] {
+    const indices: number[] = [];
+    const pattern = /"testcase_id"\s*:/g;
+    for (const match of scope.matchAll(pattern)) {
+        if (match.index !== undefined) {
+            indices.push(match.index);
+        }
+    }
+
+    const segments: string[] = [];
+    for (let i = 0; i < indices.length; i++) {
+        const start = indices[i];
+        const end = i + 1 < indices.length ? indices[i + 1] : scope.length;
+        segments.push(scope.slice(start, end));
+    }
+    return segments;
+}
+
+function addTestcaseRecord(
+    records: TestcaseResult[],
+    seen: Set<number>,
+    testcaseId: number | undefined,
+    result: string | undefined,
+    execution: number | undefined
+): void {
+    if (
+        testcaseId === undefined ||
+        !Number.isSafeInteger(testcaseId) ||
+        result === undefined ||
+        seen.has(testcaseId)
+    ) {
+        return;
+    }
+
+    seen.add(testcaseId);
+    records.push({
+        testcaseId,
+        result,
+        execution: execution !== undefined && Number.isFinite(execution) ? execution : undefined,
+    });
+}
+
+function countOccurrences(source: string, needle: string): number {
+    let count = 0;
+    let from = 0;
+    while (true) {
+        const idx = source.indexOf(needle, from);
+        if (idx < 0) {
+            return count;
+        }
+        count++;
+        from = idx + needle.length;
+    }
+}
+
+function extractQualityReport(source: string, value: string | undefined): string | undefined {
     if (!value) {
         return undefined;
     }
 
-    const reference =
-        /^\$([A-Za-z0-9]+)$/
-            .exec(
-                value
-            )?.[1];
-
+    const reference = /^\$([A-Za-z0-9]+)$/.exec(value)?.[1];
     if (!reference) {
         return value;
     }
 
-    const flightStream =
-        extractNextFlightStream(
-            source
-        );
-
+    const flightStream = extractNextFlightStream(source);
     if (!flightStream) {
         return undefined;
     }
 
-    const marker =
-        new RegExp(
-            `(?:^|\\n)${escapeRegExp(reference)}` +
-            `:T([0-9A-Fa-f]+),`
-        ).exec(
-            flightStream
-        );
-
-    if (
-        !marker ||
-        marker.index ===
-            undefined
-    ) {
-        return undefined;
-    }
-
-    const byteLength =
-        Number.parseInt(
-            marker[1],
-            16
-        );
-
-    if (
-        !Number.isSafeInteger(
-            byteLength
-        ) ||
-        byteLength < 0 ||
-        byteLength >
-            MAX_QUALITY_REPORT_BYTES
-    ) {
-        return undefined;
-    }
-
-    return takeUtf8Bytes(
-        flightStream,
-        marker.index +
-            marker[0].length,
-        byteLength
+    const marker = new RegExp(`(?:^|\\n)${escapeRegExp(reference)}:T([0-9A-Fa-f]+),`).exec(
+        flightStream
     );
+    if (!marker || marker.index === undefined) {
+        return undefined;
+    }
+
+    const byteLength = Number.parseInt(marker[1], 16);
+    if (!Number.isSafeInteger(byteLength) || byteLength < 0 || byteLength > MAX_QUALITY_REPORT_BYTES) {
+        return undefined;
+    }
+
+    return takeUtf8Bytes(flightStream, marker.index + marker[0].length, byteLength);
 }
 
+function extractNextFlightStream(source: string): string | undefined {
+    const fragments: string[] = [];
+    let length = 0;
+    const pattern = /self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)/g;
 
-function extractNextFlightStream(
-    source: string
-): string | undefined {
-    const fragments:
-        string[] = [];
-
-    let length =
-        0;
-
-    const pattern =
-        /self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)/g;
-
-    for (
-        const match
-        of source.matchAll(
-            pattern
-        )
-    ) {
-        let fragment:
-            string;
-
+    for (const match of source.matchAll(pattern)) {
+        let fragment: string;
         try {
-            fragment =
-                JSON.parse(
-                    match[1]
-                ) as string;
+            fragment = JSON.parse(match[1]) as string;
         } catch {
             continue;
         }
 
-        length +=
-            fragment.length;
-
-        if (
-            length >
-            MAX_FLIGHT_STREAM_CHARS
-        ) {
+        length += fragment.length;
+        if (length > MAX_FLIGHT_STREAM_CHARS) {
             return undefined;
         }
-
-        fragments.push(
-            fragment
-        );
+        fragments.push(fragment);
     }
 
-    return fragments.length > 0
-        ? fragments.join(
-            ""
-        )
-        : undefined;
+    return fragments.length > 0 ? fragments.join("") : undefined;
 }
 
-
-function takeUtf8Bytes(
-    source: string,
-    start: number,
-    byteLength: number
-): string | undefined {
-    if (
-        byteLength === 0
-    ) {
+function takeUtf8Bytes(source: string, start: number, byteLength: number): string | undefined {
+    if (byteLength === 0) {
         return "";
     }
 
-    const bytes =
-        new TextEncoder()
-            .encode(
-                source.slice(
-                    start
-                )
-            );
-
-    if (
-        bytes.length <
-        byteLength
-    ) {
+    const bytes = new TextEncoder().encode(source.slice(start));
+    if (bytes.length < byteLength) {
         return undefined;
     }
 
     try {
-        return new TextDecoder(
-            "utf-8",
-            {
-                fatal:
-                    true,
-            }
-        ).decode(
-            bytes.subarray(
-                0,
-                byteLength
-            )
-        );
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, byteLength));
     } catch {
         return undefined;
     }
 }
 
+function extractQualityIssues(report: string): CodeQualityIssue[] {
+    const issues: CodeQualityIssue[] = [];
+    const seen = new Set<string>();
+    const pattern = /(?:^|\r?\n)([A-Z]):\s*(\d+),\s*(\d+):\s*([^\r\n]+)/g;
 
-function extractQualityIssues(
-    report: string
-): CodeQualityIssue[] {
-    const issues:
-        CodeQualityIssue[] = [];
-
-    const seen =
-        new Set<string>();
-
-    const pattern =
-        /(?:^|\r?\n)([A-Z]):\s*(\d+),\s*(\d+):\s*([^\r\n]+)/g;
-
-    for (
-        const match
-        of report.matchAll(
-            pattern
-        )
-    ) {
-        const line =
-            Number(
-                match[2]
-            );
-
-        const column =
-            Number(
-                match[3]
-            );
-
-        const message =
-            match[4]
-                .trim()
-                .slice(
-                    0,
-                    MAX_QUALITY_MESSAGE_CHARS
-                );
+    for (const match of report.matchAll(pattern)) {
+        const line = Number(match[2]);
+        const column = Number(match[3]);
+        const message = match[4].trim().slice(0, MAX_QUALITY_MESSAGE_CHARS);
 
         if (
-            !Number.isSafeInteger(
-                line
-            ) ||
+            !Number.isSafeInteger(line) ||
             line < 1 ||
-            !Number.isSafeInteger(
-                column
-            ) ||
+            !Number.isSafeInteger(column) ||
             column < 0 ||
             !message
         ) {
             continue;
         }
 
-        const category =
-            match[1];
-
-        const key =
-            `${category}:${line}:${column}:${message}`;
-
-        if (
-            seen.has(
-                key
-            )
-        ) {
+        const category = match[1];
+        const key = `${category}:${line}:${column}:${message}`;
+        if (seen.has(key)) {
             continue;
         }
 
-        seen.add(
-            key
-        );
-
-        issues.push({
-            category,
-            line,
-            column,
-            message,
-        });
-
-        if (
-            issues.length >=
-            MAX_QUALITY_ISSUES
-        ) {
+        seen.add(key);
+        issues.push({ category, line, column, message });
+        if (issues.length >= MAX_QUALITY_ISSUES) {
             break;
         }
     }
@@ -606,111 +438,25 @@ function extractQualityIssues(
     return issues;
 }
 
-
-function extractQualityFields(
-    source: string
-): QualityFields {
-    const pattern =
-        /\\?"pep8\\?"\s*:\s*\\?"([^"\\]*)\\?"\s*,\s*\\?"pep8_score\\?"\s*:\s*(null|[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/g;
-
-    let fields:
-        QualityFields |
-        undefined;
-
-    for (
-        const match
-        of source.matchAll(
-            pattern
-        )
-    ) {
-        const score =
-            match[2] ===
-                "null"
-                ? undefined
-                : Number(
-                    match[2]
-                );
-
-        fields = {
-            report:
-                match[1],
-
-            score:
-                score !==
-                    undefined &&
-                Number.isFinite(
-                    score
-                )
-                    ? score
-                    : undefined,
-        };
-    }
-
-    return fields || {
-        report:
-            undefined,
-
-        score:
-            extractNumberField(
-                source,
-                "pep8_score"
-            ),
-    };
+function extractEscapedStringField(source: string, field: string): string | undefined {
+    const match = source.match(
+        new RegExp(`"${escapeRegExp(field)}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`)
+    );
+    return match ? decodeJsonString(match[1]) : undefined;
 }
 
-
-function extractStringField(
-    source: string,
-    field: string
-): string | undefined {
-    return source.match(
-        new RegExp(
-            `\\\\?"${escapeRegExp(field)}\\\\?"` +
-            `\\s*:\\s*` +
-            `\\\\?"([^"\\\\]*)\\\\?"`
-        )
-    )?.[1];
-}
-
-
-function extractNumberField(
-    source: string,
-    field: string
-): number | undefined {
-    const match =
-        source.match(
-            new RegExp(
-                `\\\\?"${escapeRegExp(field)}\\\\?"` +
-                `\\s*:\\s*` +
-                `(null|[-+]?\\d+(?:\\.\\d+)?(?:[eE][-+]?\\d+)?)`
-            )
-        );
-
-    if (
-        !match ||
-        match[1] === "null"
-    ) {
+function extractNumericField(source: string, field: string): number | undefined {
+    const match = source.match(
+        new RegExp(`"${escapeRegExp(field)}"\\s*:\\s*(null|[-+]?\\d+(?:\\.\\d+)?(?:[eE][-+]?\\d+)?)`)
+    );
+    if (!match || match[1] === "null") {
         return undefined;
     }
 
-    const value =
-        Number(
-            match[1]
-        );
-
-    return Number.isFinite(
-        value
-    )
-        ? value
-        : undefined;
+    const value = Number(match[1]);
+    return Number.isFinite(value) ? value : undefined;
 }
 
-
-function escapeRegExp(
-    value: string
-): string {
-    return value.replace(
-        /[.*+?^${}()|[\]\\]/g,
-        "\\$&"
-    );
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

@@ -1,348 +1,160 @@
-import * as vscode from "vscode";
+import type * as vscode from "vscode";
+import { formatTerminalSection, TerminalSectionRow } from "./terminal-format";
 
-import {
-    formatTerminalSection,
-    TerminalSectionRow,
-} from "./terminal-format";
+const MAX_PENDING_CHARS = 256 * 1024;
 
-
-const MAX_INPUT_LENGTH =
-    4096;
-
-
-interface PendingInput {
-    resolve:
-        (
-            value:
-                string |
-                undefined
-        ) => void;
-
-    hidden: boolean;
+export interface TerminalEmitterLike {
+    readonly event: vscode.Event<string>;
+    fire(data: string): void;
+    dispose(): void;
 }
 
+export interface TerminalLike {
+    show(preserveFocus?: boolean): void;
+    dispose(): void;
+}
 
-export class IJudgeTerminal
-implements vscode.Disposable {
-    private readonly writeEmitter =
-        new vscode.EventEmitter<string>();
+export interface TerminalHost {
+    createEventEmitter(): TerminalEmitterLike;
+    createTerminal(options: vscode.ExtensionTerminalOptions): TerminalLike;
+    onDidCloseTerminal(listener: (terminal: TerminalLike) => void): vscode.Disposable;
+}
 
-    private readonly closeSubscription:
-        vscode.Disposable;
+export class IJudgeTerminal implements vscode.Disposable {
+    private readonly host: TerminalHost;
+    private readonly writeEmitter: TerminalEmitterLike;
+    private readonly closeSubscription: vscode.Disposable;
+    private terminal: TerminalLike | undefined;
+    private isOpen = false;
+    private disposed = false;
+    private pendingWrites: string[] = [];
+    private pendingChars = 0;
 
-    private terminal:
-        vscode.Terminal |
-        undefined;
+    private readonly pty: vscode.Pseudoterminal = {
+        onDidWrite: (listener, thisArgs, disposables) =>
+            this.writeEmitter.event(listener, thisArgs, disposables),
 
-    private pending:
-        PendingInput |
-        undefined;
+        open: () => {
+            if (this.disposed) {
+                return;
+            }
+            this.isOpen = true;
+            this.writeEmitter.fire("iJudge Extension\r\n\r\n");
+            this.flushPendingWrites();
+        },
 
-    private input =
-        "";
+        close: () => {
+            this.isOpen = false;
+            this.terminal = undefined;
+        },
+    };
 
-
-    private readonly pty:
-        vscode.Pseudoterminal = {
-            onDidWrite:
-                this.writeEmitter.event,
-
-            open:
-                () => {
-                    this.writeLines(
-                        "iJudge Extension",
-                        ""
-                    );
-                },
-
-            close:
-                () =>
-                    this.cancelInput(),
-
-            handleInput:
-                (
-                    data
-                ) =>
-                    this.handleInput(
-                        data
-                    ),
-        };
-
-
-    constructor() {
-        this.closeSubscription =
-            vscode.window
-                .onDidCloseTerminal(
-                    (
-                        terminal
-                    ) => {
-                        if (
-                            terminal ===
-                            this.terminal
-                        ) {
-                            this.terminal =
-                                undefined;
-
-                            this.cancelInput();
-                        }
-                    }
-                );
+    constructor(host?: TerminalHost) {
+        this.host = host ?? createDefaultTerminalHost();
+        this.writeEmitter = this.host.createEventEmitter();
+        this.closeSubscription = this.host.onDidCloseTerminal((closed) => {
+            if (closed === this.terminal) {
+                this.isOpen = false;
+                this.terminal = undefined;
+            }
+        });
     }
 
-
-    show(
-        preserveFocus = false
-    ): void {
+    show(preserveFocus = false): void {
+        if (this.disposed) {
+            return;
+        }
         if (!this.terminal) {
-            this.terminal =
-                vscode.window
-                    .createTerminal({
-                        name:
-                            "iJudge",
-
-                        pty:
-                            this.pty,
-                    });
+            this.isOpen = false;
+            this.terminal = this.host.createTerminal({
+                name: "iJudge",
+                pty: this.pty,
+            });
         }
-
-        this.terminal.show(
-            preserveFocus
-        );
+        this.terminal.show(preserveFocus);
     }
 
-
-    write(
-        text: string
-    ): void {
-        this.writeEmitter.fire(
-            text
-        );
-    }
-
-
-    writeLine(
-        text = ""
-    ): void {
-        this.write(
-            `${text}\r\n`
-        );
-    }
-
-
-    writeLines(
-        ...lines: string[]
-    ): void {
-        for (
-            const line
-            of lines
-        ) {
-            this.writeLine(
-                line
-            );
-        }
-    }
-
-
-    writeSection(
-        title: string,
-        rows: readonly TerminalSectionRow[] = []
-    ): void {
-        this.writeLines(
-            ...formatTerminalSection(
-                title,
-                rows
-            )
-        );
-    }
-
-
-    async prompt(
-        prompt: string,
-        hidden = false
-    ): Promise<string | undefined> {
-        if (this.pending) {
-            throw new Error(
-                "Another iJudge input prompt is already active."
-            );
-        }
-
-        this.show(false);
-        this.write(
-            prompt
-        );
-
-        this.input =
-            "";
-
-        return new Promise(
-            (
-                resolve
-            ) => {
-                this.pending = {
-                    resolve,
-                    hidden,
-                };
-            }
-        );
-    }
-
-
-    cancelPrompt():
-        void {
-        if (!this.pending) {
+    write(text: string): void {
+        if (this.disposed || !text) {
             return;
         }
-
-        this.writeLine();
-        this.cancelInput();
-    }
-
-
-    private handleInput(
-        data: string
-    ): void {
-        if (
-            !this.pending ||
-            data.startsWith(
-                "\x1b"
-            )
-        ) {
+        if (this.isOpen) {
+            this.writeEmitter.fire(text);
             return;
         }
+        this.enqueuePendingWrite(text);
+    }
 
-        for (
-            const character
-            of data
-        ) {
-            if (!this.pending) {
-                break;
-            }
+    writeLine(text = ""): void {
+        this.write(`${text}\r\n`);
+    }
 
-            if (
-                character === "\r" ||
-                character === "\n"
-            ) {
-                this.finishInput();
-                continue;
-            }
-
-            if (
-                character === "\x03"
-            ) {
-                this.write(
-                    "^C\r\n"
-                );
-
-                this.cancelInput();
-                continue;
-            }
-
-            if (
-                character === "\x7f" ||
-                character === "\b"
-            ) {
-                this.backspace();
-                continue;
-            }
-
-            if (
-                character >= " " &&
-                this.input.length <
-                    MAX_INPUT_LENGTH
-            ) {
-                this.input +=
-                    character;
-
-                this.write(
-                    this.pending.hidden
-                        ? "*"
-                        : character
-                );
-            }
+    writeLines(...lines: string[]): void {
+        for (const line of lines) {
+            this.writeLine(line);
         }
     }
 
+    writeSection(title: string, rows: readonly TerminalSectionRow[] = []): void {
+        this.writeLines(...formatTerminalSection(title, rows));
+    }
 
-    private backspace():
-        void {
-        if (
-            !this.pending ||
-            this.input.length === 0
-        ) {
+    dispose(): void {
+        if (this.disposed) {
             return;
         }
-
-        this.input =
-            this.input.slice(
-                0,
-                -1
-            );
-
-        this.write(
-            "\b \b"
-        );
-    }
-
-
-    private finishInput():
-        void {
-        if (!this.pending) {
-            return;
-        }
-
-        const pending =
-            this.pending;
-
-        const value =
-            this.input;
-
-        this.pending =
-            undefined;
-
-        this.input =
-            "";
-
-        this.write(
-            "\r\n"
-        );
-
-        pending.resolve(
-            value
-        );
-    }
-
-
-    private cancelInput():
-        void {
-        if (!this.pending) {
-            return;
-        }
-
-        const pending =
-            this.pending;
-
-        this.pending =
-            undefined;
-
-        this.input =
-            "";
-
-        pending.resolve(
-            undefined
-        );
-    }
-
-
-    dispose():
-        void {
-        this.cancelInput();
-
+        this.disposed = true;
+        this.isOpen = false;
+        this.pendingWrites = [];
+        this.pendingChars = 0;
         this.terminal?.dispose();
-
-        this.terminal =
-            undefined;
-
+        this.terminal = undefined;
         this.closeSubscription.dispose();
         this.writeEmitter.dispose();
     }
+
+    private enqueuePendingWrite(text: string): void {
+        if (text.length >= MAX_PENDING_CHARS) {
+            this.pendingWrites = [text.slice(text.length - MAX_PENDING_CHARS)];
+            this.pendingChars = this.pendingWrites[0].length;
+            return;
+        }
+
+        this.pendingWrites.push(text);
+        this.pendingChars += text.length;
+
+        while (this.pendingChars > MAX_PENDING_CHARS && this.pendingWrites.length > 1) {
+            const removed = this.pendingWrites.shift();
+            if (removed) {
+                this.pendingChars -= removed.length;
+            }
+        }
+    }
+
+    private flushPendingWrites(): void {
+        if (this.pendingWrites.length === 0) {
+            return;
+        }
+        const queued = this.pendingWrites;
+        this.pendingWrites = [];
+        this.pendingChars = 0;
+        for (const chunk of queued) {
+            this.writeEmitter.fire(chunk);
+        }
+    }
+}
+
+function createDefaultTerminalHost(): TerminalHost {
+    const vscodeApi = loadVscode();
+    return {
+        createEventEmitter: () => new vscodeApi.EventEmitter<string>(),
+        createTerminal: (options) => vscodeApi.window.createTerminal(options),
+        onDidCloseTerminal: (listener) =>
+            vscodeApi.window.onDidCloseTerminal((terminal) => listener(terminal)),
+    };
+}
+
+function loadVscode(): typeof vscode {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("vscode") as typeof vscode;
 }

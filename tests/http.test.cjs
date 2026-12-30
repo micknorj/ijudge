@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 
 const {
     assertAuthenticatedResponse,
+    extractAccessToken,
     fetchIJudge,
     ijUrl,
     isActionNotFoundResponse,
@@ -10,7 +11,7 @@ const {
     isSessionExpiredResponse,
     readTextLimited,
 } = require("../out/http.js");
-const { SessionExpiredError } = require("../out/errors.js");
+const { OperationCancelledError, SessionExpiredError } = require("../out/errors.js");
 
 const originalFetch = global.fetch;
 
@@ -155,4 +156,79 @@ test("readTextLimited enforces actual byte size even without content-length", as
 
 test("readTextLimited returns content within the configured bound", async () => {
     assert.equal(await readTextLimited(new Response("hello"), 5), "hello");
+});
+
+test("readTextLimited aborts when a response body stalls past the remaining request timeout", async () => {
+    let cancelled = false;
+    global.fetch = async () => {
+        const stream = new ReadableStream({
+            start(controller) {
+                controller.enqueue(new TextEncoder().encode("partial"));
+            },
+            cancel() {
+                cancelled = true;
+            },
+        });
+        return new Response(stream, { status: 200 });
+    };
+
+    const response = await fetchIJudge("/courses", {}, undefined, 40);
+    await assert.rejects(
+        readTextLimited(response, 1024, "stalled body"),
+        /timed out/
+    );
+    assert.equal(cancelled, true);
+});
+
+test("fetchIJudge and readTextLimited throw OperationCancelledError on external AbortSignal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await assert.rejects(
+        fetchIJudge("/courses", { signal: controller.signal }),
+        (error) => error instanceof OperationCancelledError
+    );
+
+    const streamController = new AbortController();
+    let cancelled = false;
+    const stream = new ReadableStream({
+        start(ctrl) {
+            ctrl.enqueue(new TextEncoder().encode("chunk"));
+        },
+        cancel() {
+            cancelled = true;
+        },
+    });
+    const response = new Response(stream, { status: 200 });
+    setTimeout(() => streamController.abort(), 15);
+
+    await assert.rejects(
+        readTextLimited(response, 1024, "aborted body", { timeoutMs: 2000, signal: streamController.signal }),
+        (error) => error instanceof OperationCancelledError
+    );
+    assert.equal(cancelled, true);
+});
+
+test("extractAccessToken reads getSetCookie entries and rejects empty or deleted tokens", () => {
+    const multi = new Headers();
+    multi.append("set-cookie", "other=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/");
+    multi.append("set-cookie", "access_token=synthetic-good-token; Path=/; HttpOnly; SameSite=Lax");
+    assert.equal(extractAccessToken(multi), "synthetic-good-token");
+
+    const deleted = new Headers();
+    deleted.append("set-cookie", "access_token=deleted; Path=/; Max-Age=0");
+    assert.equal(extractAccessToken(deleted), undefined);
+
+    const empty = new Headers();
+    empty.append("set-cookie", "access_token=; Path=/");
+    assert.equal(extractAccessToken(empty), undefined);
+
+    const expired = new Headers();
+    expired.append("set-cookie", "access_token=stale-token; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+    assert.equal(extractAccessToken(expired), undefined);
+
+    const overwritten = new Headers();
+    overwritten.append("set-cookie", "access_token=first-token; Path=/");
+    overwritten.append("set-cookie", "access_token=; Path=/; Max-Age=0");
+    assert.equal(extractAccessToken(overwritten), undefined);
 });

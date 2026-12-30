@@ -44,3 +44,29 @@ test("field helpers return undefined for missing or incompatible values", () => 
     assert.equal(getNumberField(object, "integer"), undefined);
     assert.equal(getBooleanField(object, "yes"), undefined);
 });
+
+test("findFlatObjects handles braces inside JSON strings and nested objects", () => {
+    const source = `prefix {"cp_id":3155,"meta":{"cp_title":"Inner } {","nested":{"x":1}},"cp_title":"Dict {a: 1} \\"quoted\\""} suffix`;
+    const objects = findFlatObjects(source, "cp_id");
+    assert.equal(objects.length, 1);
+    assert.equal(getNumberField(objects[0], "cp_id"), 3155);
+    assert.equal(getStringField(objects[0], "cp_title"), 'Dict {a: 1} "quoted"');
+});
+
+test("findFlatObjects does not match marker fields only inside nested child objects", () => {
+    const source = `{"outer":true,"child":{"cp_id":3155,"cp_title":"Real"}}`;
+    const objects = findFlatObjects(source, "cp_id");
+    assert.deepEqual(objects, [`{"cp_id":3155,"cp_title":"Real"}`]);
+});
+
+test("findFlatObjects survives stray unmatched quotes in preceding HTML/JS lines", () => {
+    const html = [
+        `<script>const quote = '"';</script>`,
+        `<script>self.__next_f.push([1,${JSON.stringify('{"courseId":78,')}])</script>`,
+        `<script>self.__next_f.push([1,${JSON.stringify('"courseName":"Programming","enrolled":true}')}])</script>`,
+    ].join("\n");
+    const objects = findFlatObjects(normalizeNextPayload(html), "courseId");
+    assert.ok(objects.length >= 1);
+    assert.equal(getNumberField(objects[0], "courseId"), 78);
+    assert.equal(getStringField(objects[0], "courseName"), "Programming");
+});

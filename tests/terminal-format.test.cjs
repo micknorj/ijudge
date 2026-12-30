@@ -63,3 +63,18 @@ test("sanitizes control characters and terminal escape sequences", () => {
         ]
     );
 });
+
+test("strips OSC, DCS/APC, 2-byte ESC, and BiDi override sequences", () => {
+    assert.equal(
+        sanitizeTerminalText("Hello\u001b]0;Fake Title\u0007 World\u001b]52;c;abc\u001b\\!"),
+        "Hello World!"
+    );
+    assert.equal(
+        sanitizeTerminalText("Safe\u001bP1$r0\u001b\\ \u001b_apc\u001b\\Text\u001b7"),
+        "Safe Text"
+    );
+    assert.equal(
+        sanitizeTerminalText("Normal\u202Ereversed\u2066isolated\u2069"),
+        "Normalreversedisolated"
+    );
+});

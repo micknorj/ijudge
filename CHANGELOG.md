@@ -2,6 +2,34 @@
 
 Notable changes to iJudge Extension.
 
+## 1.0.0 - 2026-12-29
+
+Major release with instant live score reception, centralized editor title-bar controls, native login prompts, and hardened reliability.
+
+### Added
+
+- Instant score reception using live iJudge's same-origin SSE stream (`/api/submissions/<id>/stream`), immediately refreshing `/submissions/<id>/overview` on completion for score and PEP-8 quality details, with automatic fast-polling fallback (`Retry-After` and bounded backoff on `429`/`5xx`)
+- Adjacent editor title-bar dropdown menu (`⌄`, **iJudge Account & Options**) next to **Submit to iJudge** (`↑`) with a smart `micknorj.tools.ijudge.isLoggedIn` toggle showing only **Login** when signed out or **Logout** when signed in, plus **Show Login Status**
+- Local-only `onLanguage:python` activation syncing login context from SecretStorage and `secrets.onDidChange` with zero network requests on startup
+- Cancellable progress notification (`withProgress`) wired to a unified `AbortController` across discovery, submission, and score waiting
+- Outbound 1 MB UTF-8 source-size cap before submission requests
+
+### Changed
+
+- Switched login prompts from custom terminal keystroke handling to native VS Code `showInputBox` prompts with masked password entry and clean Escape cancellation
+- Simplified `IJudgeTerminal` into a lightweight, race-free output-only `Pseudoterminal` with bounded FIFO pre-open write buffering and automatic re-show on final verdict or error
+- Parallelized frontend script discovery (bounded concurrency, immediate raw-script disposal) and multi-course assignment lookup (bounded concurrency with early abort on match and `authGeneration`-keyed caches)
+- Standardized dev/test toolchain on Node.js >=24 LTS, pinned `@types/vscode` to `1.90.0`, added clean release compilation (`tsconfig.release.json`) with zero `.js.map` files or `sourceMappingURL` comments in packaged VSIX builds, and verified zero npm audit vulnerabilities
+
+### Fixed
+
+- Kept request timeouts active through response body streaming (`readTextLimited`) and plumbed external `AbortSignal` cancellation cleanly
+- Preserved stored session tokens when `isSessionValid()` encounters unrecognized HTTP 200 markup or maintenance pages (throwing `IJudgeCompatibilityError` instead of wiping credentials)
+- Parsed `Set-Cookie` headers via `getSetCookie()` while rejecting empty, expired, or deleted `access_token` cookies
+- Replaced brace-fragile object scanning with balanced-brace, JSON-string-aware scanning in `payload.ts` and strictly scoped, field-order-independent submission/testcase/quality parsing in `submission-result.ts` (eliminating multi-submission bleed)
+- Rejected mismatched triple-quote markers (`"""3155'''`) in `source.ts` and tightened OSC/DCS/ESC/BiDi sanitization in `terminal-format.ts`
+- Normalized `IJudgeCompatibilityError` handling across `submissions.ts`, added explicit ambiguous-submission reminders, and standardized LF line endings and compact TypeScript formatting across the repository
+
 ## 0.8.2 - 2026-09-19
 
 Exam-labelled practice assignment compatibility release.
@@ -83,7 +111,7 @@ Compatibility-safety and diagnostics development release.
 ### Repository
 
 - Tracked development tests with the public source from the 0.8 development line onward
-- Kept `tests/` excluded from distributed VSIX packages through `.vscodeignore`
+- Kept `tests/` excluded from distributed VSIX packages through the `package.json` `"files"` allowlist
 - Kept tests runnable with Node's built-in test runner
 
 ## 0.7.0 - 2026-09-02

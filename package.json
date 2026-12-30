@@ -2,18 +2,18 @@
   "name": "tools-ijudge",
   "displayName": "iJudge Extension",
   "description": "An unofficial KMITL iJudge assignment submission extension for VS Code and VSCodium. Part of Mick's Tools.",
-  "version": "0.8.2",
+  "version": "1.0.0",
   "publisher": "micknorj",
   "author": "micknorj",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/micknorj/ijudge-extension.git"
+    "url": "https://github.com/micknorj/ijudge.git"
   },
   "bugs": {
-    "url": "https://github.com/micknorj/ijudge-extension/issues"
+    "url": "https://github.com/micknorj/ijudge/issues"
   },
-  "homepage": "https://github.com/micknorj/ijudge-extension#readme",
+  "homepage": "https://github.com/micknorj/ijudge#readme",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -27,6 +27,9 @@
     "submission",
     "python",
     "micks-tools"
+  ],
+  "activationEvents": [
+    "onLanguage:python"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -49,27 +52,67 @@
         "title": "iJudge: Show Login Status"
       }
     ],
+    "submenus": [
+      {
+        "id": "micknorj.tools.ijudge.menu",
+        "label": "iJudge Account & Options",
+        "icon": "$(chevron-down)"
+      }
+    ],
     "menus": {
       "editor/title": [
         {
           "command": "micknorj.tools.ijudge.submit",
           "when": "editorLangId == python && resourceScheme == file",
           "group": "navigation@10"
+        },
+        {
+          "submenu": "micknorj.tools.ijudge.menu",
+          "when": "editorLangId == python && resourceScheme == file",
+          "group": "navigation@11"
+        }
+      ],
+      "micknorj.tools.ijudge.menu": [
+        {
+          "command": "micknorj.tools.ijudge.login",
+          "when": "!micknorj.tools.ijudge.isLoggedIn",
+          "group": "1_auth@1"
+        },
+        {
+          "command": "micknorj.tools.ijudge.logout",
+          "when": "micknorj.tools.ijudge.isLoggedIn",
+          "group": "1_auth@1"
+        },
+        {
+          "command": "micknorj.tools.ijudge.loginStatus",
+          "group": "2_status@1"
         }
       ]
     }
   },
   "scripts": {
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "vscode:prepublish": "npm run compile",
-    "package": "vsce package",
-    "package:list": "vsce ls --tree"
+    "clean": "node -e \"require('fs').rmSync('out', { recursive: true, force: true })\"",
+    "compile": "npm run clean && tsc -p .",
+    "compile:release": "npm run clean && tsc -p tsconfig.release.json",
+    "watch": "tsc -w -p .",
+    "test": "npm run compile && node --test tests/*.test.cjs",
+    "vscode:prepublish": "npm run compile:release",
+    "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "@types/vscode": "^1.90.0",
-    "@vscode/vsce": "^3.9.2",
-    "typescript": "^5.0.0"
+    "@types/node": "^24.19.5",
+    "@types/vscode": "1.90.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.9.3"
+  },
+  "files": [
+    "out/*.js",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.12"
+    }
   }
 }

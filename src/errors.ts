@@ -1,12 +1,16 @@
 export class SessionExpiredError extends Error {
-    constructor(
-        message = "Your iJudge session has expired."
-    ) {
+    constructor(message = "Your iJudge session has expired.") {
         super(message);
         this.name = "SessionExpiredError";
     }
 }
 
+export class OperationCancelledError extends Error {
+    constructor(message = "Operation cancelled.") {
+        super(message);
+        this.name = "OperationCancelledError";
+    }
+}
 
 export type IJudgeCompatibilityErrorCode =
     | "ACTION_NOT_FOUND"
@@ -16,21 +20,12 @@ export type IJudgeCompatibilityErrorCode =
     | "PROBLEM_DATA_UNRECOGNIZED"
     | "RESULT_DATA_UNRECOGNIZED";
 
-
 export class IJudgeCompatibilityError extends Error {
-    readonly code:
-        IJudgeCompatibilityErrorCode;
+    readonly code: IJudgeCompatibilityErrorCode;
 
-    constructor(
-        code: IJudgeCompatibilityErrorCode,
-        message: string
-    ) {
+    constructor(code: IJudgeCompatibilityErrorCode, message: string) {
         super(message);
-
-        this.name =
-            "IJudgeCompatibilityError";
-
-        this.code =
-            code;
+        this.name = "IJudgeCompatibilityError";
+        this.code = code;
     }
 }

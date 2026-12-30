@@ -9,7 +9,7 @@ const {
     getSubmitAction,
     parseServerActionReferences,
 } = require("../out/actions.js");
-const { IJudgeCompatibilityError } = require("../out/errors.js");
+const { IJudgeCompatibilityError, OperationCancelledError } = require("../out/errors.js");
 
 const originalFetch = global.fetch;
 
@@ -233,4 +233,56 @@ test("action cache avoids repeat discovery until cleared", async () => {
     clearActionCache();
     assert.equal(await getLoginAction(), "cached-login");
     assert.equal(calls, 2);
+});
+
+test("script discovery fetches chunks in bounded parallel batches", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const scripts = Array.from({ length: 12 }, (_, i) => `/_next/static/chunks/chunk-${i}.js`);
+
+    global.fetch = async (url) => {
+        if (url.endsWith("/signin")) {
+            return new Response(pageWithScripts(...scripts), { status: 200 });
+        }
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        inFlight--;
+        return new Response(
+            url.endsWith("chunk-11.js") ? actionRef("parallel-login", "signIn") : "/* empty */",
+            { status: 200 }
+        );
+    };
+
+    assert.equal(await getLoginAction(), "parallel-login");
+    assert.ok(maxInFlight >= 2, `expected parallel script fetches, got maxInFlight=${maxInFlight}`);
+    assert.ok(maxInFlight <= 5, `expected bounded concurrency <= 5, got maxInFlight=${maxInFlight}`);
+});
+
+test("script discovery propagates external cancellation instead of reporting incomplete scan", async () => {
+    const controller = new AbortController();
+    global.fetch = async (url, init) => {
+        if (url.endsWith("/signin")) {
+            return new Response(pageWithScripts("/_next/static/chunks/a.js"), { status: 200 });
+        }
+        controller.abort();
+        return new Promise((_resolve, reject) => {
+            if (init.signal.aborted) {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+                return;
+            }
+            init.signal.addEventListener("abort", () => {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+            }, { once: true });
+        });
+    };
+
+    await assert.rejects(
+        getLoginAction(controller.signal),
+        (error) => error instanceof OperationCancelledError
+    );
 });
